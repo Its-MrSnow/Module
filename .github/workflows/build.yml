@@ -1,0 +1,170 @@
+name: Build GalleryNpeFix
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Generate project
+        run: |
+          P=app/src/main
+          mkdir -p $P/java/com/example/gallerynpefix $P/assets $P/res/values
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  maven { url 'https://api.xposed.info/' }
+              }
+          }
+          rootProject.name = 'GalleryNpeFix'
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=false
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.example.gallerynpefix'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.example.gallerynpefix'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          dependencies {
+              compileOnly 'de.robv.android.xposed:api:82'
+          }
+          EOF
+
+          cat > $P/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="Gallery NPE Fix">
+                  <meta-data android:name="xposedmodule" android:value="true"/>
+                  <meta-data android:name="xposeddescription" android:value="Fixes Samsung Gallery getFaceGroupIds NPE"/>
+                  <meta-data android:name="xposedminversion" android:value="82"/>
+                  <meta-data android:name="xposedscope" android:resource="@array/xposedscope"/>
+              </application>
+          </manifest>
+          EOF
+
+          cat > $P/res/values/arrays.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string-array name="xposedscope">
+                  <item>com.sec.android.gallery3d</item>
+              </string-array>
+          </resources>
+          EOF
+
+          echo "com.example.gallerynpefix.GalleryNpeFix" > $P/assets/xposed_init
+
+          cat > $P/java/com/example/gallerynpefix/GalleryNpeFix.java <<'EOF'
+          package com.example.gallerynpefix;
+
+          import java.lang.reflect.Method;
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.HashMap;
+          import java.util.HashSet;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.Set;
+
+          import de.robv.android.xposed.IXposedHookLoadPackage;
+          import de.robv.android.xposed.XC_MethodHook;
+          import de.robv.android.xposed.XposedBridge;
+          import de.robv.android.xposed.XposedHelpers;
+          import de.robv.android.xposed.callbacks.XC_LoadPackage;
+
+          public class GalleryNpeFix implements IXposedHookLoadPackage {
+
+              private static final String TAG = "GalleryNpeFix";
+              private static final String TARGET =
+                      "com.samsung.android.gallery.module.details."
+                              + "DetailsRelatedDataLoader$CreatureGroupConverter";
+
+              @Override
+              public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
+                  if (!lpparam.packageName.equals("com.sec.android.gallery3d")) return;
+
+                  Class<?> clazz = XposedHelpers.findClassIfExists(TARGET, lpparam.classLoader);
+                  if (clazz == null) {
+                      XposedBridge.log(TAG + ": class not found: " + TARGET);
+                      return;
+                  }
+
+                  XC_MethodHook guard = new XC_MethodHook() {
+                      @Override
+                      protected void afterHookedMethod(MethodHookParam param) {
+                          if (param.getThrowable() instanceof NullPointerException) {
+                              Class<?> rt = ((Method) param.method).getReturnType();
+                              param.setThrowable(null);
+                              param.setResult(emptyFor(rt));
+                              XposedBridge.log(TAG + ": suppressed NPE in " + param.method.getName());
+                          }
+                      }
+                  };
+
+                  int n = XposedBridge.hookAllMethods(clazz, "getFaceGroupIds", guard).size();
+                  XposedBridge.log(TAG + ": hooked getFaceGroupIds x" + n);
+              }
+
+              private static Object emptyFor(Class<?> t) {
+                  if (t == void.class) return null;
+                  if (t == boolean.class) return false;
+                  if (t == int.class) return 0;
+                  if (t == long.class) return 0L;
+                  if (t == String.class) return "";
+                  if (t.isArray()) return java.lang.reflect.Array.newInstance(t.getComponentType(), 0);
+                  if (t.isAssignableFrom(ArrayList.class)) return new ArrayList<>();
+                  if (t.isAssignableFrom(HashSet.class)) return new HashSet<>();
+                  if (t.isAssignableFrom(HashMap.class)) return new HashMap<>();
+                  if (t == List.class) return Collections.emptyList();
+                  if (t == Set.class) return Collections.emptySet();
+                  if (t == Map.class) return Collections.emptyMap();
+                  return null;
+              }
+          }
+          EOF
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GalleryNpeFix-apk
+          path: app/build/outputs/apk/debug/*.apk
